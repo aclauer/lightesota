@@ -237,10 +237,16 @@ class LightingBridge:
         self.team = config.get("LIGHTESOTA_GISKARD_TEAM_ID", "")
         self.channel = config.get("LIGHTESOTA_GISKARD_CHANNEL_ID", "")
         channel_valid, self.channel_wildcard, self.channels = parse_channels(self.channel)
+        raw_relay_channel = config.get("LIGHTESOTA_GISKARD_RELAY_CHANNEL_ID", "")
+        self.relay_channel = raw_relay_channel.strip() if isinstance(raw_relay_channel, str) else ""
+        relay_channel_valid = (
+            isinstance(raw_relay_channel, str)
+            and (self.relay_channel == "" or CHANNEL_ID_RE.fullmatch(self.relay_channel) is not None)
+        )
         self.users = frozenset(x.strip() for x in config.get("LIGHTESOTA_GISKARD_USER_IDS", "").split(",") if x.strip())
         self.enabled = bool(self.enabled and isinstance(self.team, str)
                             and re.fullmatch(r"T[A-Z0-9]{2,31}", self.team)
-                            and channel_valid and self.users
+                            and channel_valid and relay_channel_valid and self.users
                             and all(re.fullmatch(r"[UW][A-Z0-9]{2,31}", x) for x in self.users))
         self.client = client
         if self.client is None and self.enabled:
@@ -308,7 +314,8 @@ class LightingBridge:
         # A Slack message is stable across gateway retries/restarts; Hermes session
         # and turn IDs are not. Runtime correlation is checked separately below.
         digest = hashlib.sha256(json.dumps([self.team, chat_id, user_id, message]).encode()).hexdigest()
-        return Identity(self.team, chat_id, user_id, digest)
+        outbound_channel = self.relay_channel or chat_id
+        return Identity(self.team, outbound_channel, user_id, digest)
 
     def before_llm(self, **metadata):
         try:

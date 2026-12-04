@@ -523,6 +523,61 @@ class PluginTests(unittest.TestCase):
             with mock.patch.dict(sys.modules, {"agent": fake_agent, "agent.secret_scope": fake_scope}):
                 self.assertEqual(plugin.slack_bot_token(), "")
 
+    def test_optional_relay_channel_override_enforces_live_channel_and_forwards_relay_id(self):
+        # Malformed LIGHTESOTA_GISKARD_RELAY_CHANNEL_ID fails closed.
+        for bad in ("*", "D01234567", "C1", "C0123,C0456"):
+            bad_bridge = plugin.LightingBridge(
+                {**CONFIG, "LIGHTESOTA_GISKARD_CHANNEL_ID": "*", "LIGHTESOTA_GISKARD_RELAY_CHANNEL_ID": bad},
+                session_env=lambda k, d="": self.session.get(k, d),
+                client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+                claim_event=lambda key: True,
+            )
+            self.assertFalse(bad_bridge.enabled, bad)
+
+        # Valid LIGHTESOTA_GISKARD_RELAY_CHANNEL_ID validates live chat_id (including internal-only gate),
+        # hashes live chat_id into turnId, and forwards relay channelId outbound.
+        cfg = {
+            **CONFIG,
+            "LIGHTESOTA_GISKARD_CHANNEL_ID": "*",
+            "LIGHTESOTA_GISKARD_RELAY_CHANNEL_ID": CHANNEL,
+        }
+        lookups = []
+        def lookup(cid):
+            lookups.append(cid)
+            if cid == "C0ENG9999":
+                return {"ok": True, "channel": {"id": cid, "is_channel": True, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}}
+            return {"ok": True, "channel": {"id": cid, "is_channel": True, "is_ext_shared": True, "is_shared": True, "is_im": False, "is_mpim": False}}
+
+        bridge = plugin.LightingBridge(
+            cfg, session_env=lambda k, d="": self.session.get(k, d),
+            client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+            claim_event=lambda key: self.claims.append(key) or True,
+            channel_info_lookup=lookup,
+        )
+        self.assertTrue(bridge.enabled)
+        self.session["HERMES_SESSION_CHAT_ID"] = "C0ENG9999"
+        bridge.before_llm(turn_id="turn-relay", session_id="session-one")
+        res = json.loads(bridge.around_tool(
+            tool_name="lighting_apply", args={"command": COMMAND}, turn_id="turn-relay", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_apply", a),
+        ))
+        self.assertTrue(res["ok"])
+        expected_digest = hashlib.sha256(
+            json.dumps([TEAM, "C0ENG9999", USER, self.session["HERMES_SESSION_MESSAGE_ID"]]).encode()
+        ).hexdigest()
+        sent = self.client.calls[-1][1]["identity"]
+        self.assertEqual(sent["channelId"], CHANNEL)
+        self.assertEqual(sent["turnId"], expected_digest)
+        self.assertEqual(lookups, ["C0ENG9999"])
+
+        # External Slack Connect channel is still rejected fail-closed even with relay override set.
+        self.session["HERMES_SESSION_CHAT_ID"] = "C0EXT9999"
+        denied = json.loads(bridge.around_tool(
+            tool_name="lighting_state", args={}, turn_id="turn-ext", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_state", a),
+        ))
+        self.assertFalse(denied["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
