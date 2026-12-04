@@ -48,13 +48,32 @@ const digest = (token: string) => createHash("sha256").update(token).digest();
 const actorKey = (identity: Identity) => JSON.stringify([identity.teamId, identity.channelId, identity.userId, identity.turnId]);
 const hex = (values: number[]) => "#" + values.slice(0, 3).map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
 
+const CHANNEL_ID = /^C[A-Z0-9]{2,31}$/;
+
+function parseChannels(raw: string | undefined) {
+  if (typeof raw !== "string") return { valid: false, wildcard: false, channels: new Set<string>() };
+  if (raw.trim() === "*") return { valid: true, wildcard: true, channels: new Set<string>() };
+  const list = raw.split(",").map((v) => v.trim());
+  const valid = list.length > 0 && list.length <= 100 && list.every((c) => CHANNEL_ID.test(c));
+  return { valid, wildcard: false, channels: new Set(valid ? list : []) };
+}
+
 function settings(env: NodeJS.ProcessEnv) {
   const token = env.LIGHTESOTA_GISKARD_TOKEN ?? "";
-  const teamId = env.LIGHTESOTA_GISKARD_TEAM_ID ?? "", channelId = env.LIGHTESOTA_GISKARD_CHANNEL_ID ?? "";
+  const teamId = env.LIGHTESOTA_GISKARD_TEAM_ID ?? "";
+  const channelSpec = parseChannels(env.LIGHTESOTA_GISKARD_CHANNEL_ID);
   const users = (env.LIGHTESOTA_GISKARD_USER_IDS ?? "").split(",").map((v) => v.trim());
   const valid = /^[\x21-\x7e]{32,1024}$/.test(token) && /^T[A-Z0-9]{2,31}$/.test(teamId)
-    && /^C[A-Z0-9]{2,31}$/.test(channelId) && users.length <= 100 && users.every((u) => /^[UW][A-Z0-9]{2,31}$/.test(u));
-  return { enabled: env.LIGHTESOTA_GISKARD_ENABLED === "1", valid, tokenDigest: digest(token), teamId, channelId, users: new Set(users) };
+    && channelSpec.valid && users.length <= 100 && users.every((u) => /^[UW][A-Z0-9]{2,31}$/.test(u));
+  return {
+    enabled: env.LIGHTESOTA_GISKARD_ENABLED === "1",
+    valid,
+    tokenDigest: digest(token),
+    teamId,
+    channelWildcard: channelSpec.wildcard,
+    channels: channelSpec.channels,
+    users: new Set(users),
+  };
 }
 
 /** Separate authority: no browser cookie, existing bearer token, role, prompt or model may grant access. */
@@ -114,10 +133,11 @@ export function createGiskardApi(ctx: Context, options: GiskardOptions = {}) {
   function identify(raw: unknown): Identity {
     const v = exact(raw, ["teamId", "channelId", "userId", "turnId"], "identity");
     if (typeof v.teamId !== "string" || !/^T[A-Z0-9]{2,31}$/.test(v.teamId)
-      || typeof v.channelId !== "string" || !/^C[A-Z0-9]{2,31}$/.test(v.channelId)
+      || typeof v.channelId !== "string" || !CHANNEL_ID.test(v.channelId)
       || typeof v.userId !== "string" || !/^[UW][A-Z0-9]{2,31}$/.test(v.userId)
       || typeof v.turnId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(v.turnId)) fail(400, "invalid_request", "Invalid trusted identity");
-    if (v.teamId !== configured.teamId || v.channelId !== configured.channelId || !configured.users.has(v.userId)) fail(403, "identity_denied", "Trusted identity is not allowed");
+    const channelAllowed = configured.channelWildcard || configured.channels.has(v.channelId);
+    if (v.teamId !== configured.teamId || !channelAllowed || !configured.users.has(v.userId)) fail(403, "identity_denied", "Trusted identity is not allowed");
     return { teamId: v.teamId, channelId: v.channelId, userId: v.userId, turnId: v.turnId };
   }
   function ordinaryFixtures() {

@@ -201,6 +201,38 @@ test("configuration and exact trusted identities fail closed; no public configur
   for (const key of ["rig", "settings", "history", "lasers", "haze", "username", "hueLightId"]) assert.equal(Object.hasOwn(r.body.state, key), false);
 });
 
+test("channel allowlist supports comma-separated IDs and wildcard while failing closed on invalid config or foreign identities", (t) => {
+  const h = harness(t);
+  const tooMany = Array.from({ length: 101 }, (_, i) => `C${String(i).padStart(4, "0")}`).join(",");
+  for (const bad of ["", "   ", "C1", `C${"A".repeat(32)}`, "DTEST123", "GTEST123", "c0cb4rfq55y", "C0CB4RFQ55Y,", ",C0CB4RFQ55Y", "C0CB4RFQ55Y,*", "*,*", tooMany]) {
+    const api = h.makeApi({ env: { ...env, LIGHTESOTA_GISKARD_CHANNEL_ID: bad } });
+    assert.equal(h.call("state", { identity }, `Bearer ${token}`, api).code, 503, bad);
+  }
+
+  const listApi = h.makeApi({ env: { ...env, LIGHTESOTA_GISKARD_CHANNEL_ID: `${identity.channelId}, CSECOND99` } });
+  assert.equal(h.call("state", { identity }, `Bearer ${token}`, listApi).code, 200);
+  assert.equal(h.call("state", { identity: { ...identity, channelId: "CSECOND99" } }, `Bearer ${token}`, listApi).code, 200);
+  assert.equal(h.call("state", { identity: { ...identity, channelId: "COTHER99" } }, `Bearer ${token}`, listApi).code, 403);
+  for (const invalidChannel of ["DTEST123", "GTEST123", "*", "C1", "", 123]) {
+    assert.equal(h.call("state", { identity: { ...identity, channelId: invalidChannel } }, `Bearer ${token}`, listApi).code, 400);
+  }
+
+  const wildApi = h.makeApi({ env: { ...env, LIGHTESOTA_GISKARD_CHANNEL_ID: "*" } });
+  assert.equal(h.call("state", { identity }, `Bearer ${token}`, wildApi).code, 200);
+  assert.equal(h.call("state", { identity: { ...identity, channelId: "COTHER99" } }, `Bearer ${token}`, wildApi).code, 200);
+  for (const invalidChannel of ["DTEST123", "GTEST123", "*", "C1", "", 123]) {
+    assert.equal(h.call("state", { identity: { ...identity, channelId: invalidChannel } }, `Bearer ${token}`, wildApi).code, 400);
+  }
+  for (const spoof of [{ teamId: "TOTHER" }, { userId: "UOTHER" }]) {
+    assert.equal(h.call("state", { identity: { ...identity, channelId: "COTHER99", ...spoof } }, `Bearer ${token}`, wildApi).code, 403);
+  }
+  const ch1Lease = h.call("lease", { identity }, `Bearer ${token}`, wildApi);
+  assert.equal(ch1Lease.code, 200);
+  const command = { kind: "set_lights", fixtureIds: ["w1"], brightness: 20 };
+  assert.equal(h.call("apply", { identity: { ...identity, channelId: "COTHER99" }, leaseId: ch1Lease.body.leaseId, command }, `Bearer ${token}`, wildApi).code, 409);
+  assert.equal(h.call("apply", { identity, leaseId: ch1Lease.body.leaseId, command }, `Bearer ${token}`, wildApi).code, 200);
+});
+
 test("set_lights is sticky, preserves brightness-only color/mode, and changes only selected fixtures", (t) => {
   const h = harness(t);
   h.show.setWash(["w1"], { mode: "music6", brightness: 38 });

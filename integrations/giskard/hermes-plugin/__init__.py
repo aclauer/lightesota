@@ -11,11 +11,13 @@ import re
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, HTTPRedirectHandler, ProxyHandler, build_opener
 
 TOOLS = ("lighting_state", "lighting_apply", "lighting_stop", "lighting_request")
 MAX_BODY = 65536
+CHANNEL_ID_RE = re.compile(r"C[A-Z0-9]{2,31}")
+CHANNEL_INFO_TTL = 600.0
 
 
 def denied(message="Lighting request refused: trusted Slack context or authorization is unavailable."):
@@ -164,18 +166,82 @@ def persistent_receipt(event_id):
     return EventReceipts(lambda: plugin_db("lightesota", "events.db")).claim(event_id)
 
 
+def parse_channels(raw) -> tuple[bool, bool, frozenset[str]]:
+    """Parse LIGHTESOTA_GISKARD_CHANNEL_ID into (valid, wildcard, allowlist)."""
+    if not isinstance(raw, str):
+        return (False, False, frozenset())
+    if raw.strip() == "*":
+        return (True, True, frozenset())
+    parts = [x.strip() for x in raw.split(",")]
+    if not parts or len(parts) > 100 or not all(CHANNEL_ID_RE.fullmatch(x) for x in parts):
+        return (False, False, frozenset())
+    return (True, False, frozenset(parts))
+
+
+def slack_bot_token() -> str:
+    try:
+        from agent.secret_scope import get_secret
+    except ImportError:
+        val = os.environ.get("SLACK_BOT_TOKEN", "")
+        return val if isinstance(val, str) else ""
+    try:
+        val = get_secret("SLACK_BOT_TOKEN", "")
+    except Exception:
+        return ""
+    return val if isinstance(val, str) else ""
+
+
+def is_internal_slack_channel(info: Any, expected_channel_id: str | None = None) -> bool:
+    if not isinstance(info, dict) or info.get("ok") is not True:
+        return False
+    channel = info.get("channel")
+    if not isinstance(channel, dict):
+        return False
+    if expected_channel_id is not None and channel.get("id") not in (None, expected_channel_id):
+        return False
+    if not (channel.get("is_channel") is True or channel.get("is_group") is True):
+        return False
+    for flag in ("is_ext_shared", "is_shared", "is_pending_ext_shared", "is_im", "is_mpim"):
+        if flag in channel and channel.get(flag) is not False:
+            return False
+    return True
+
+
+def fetch_slack_channel_info(channel_id: str, *, token_provider=slack_bot_token, opener=None) -> dict[str, Any] | None:
+    if not isinstance(channel_id, str) or CHANNEL_ID_RE.fullmatch(channel_id) is None:
+        return None
+    token = token_provider()
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        return None
+    url = "https://slack.com/api/conversations.info?" + urlencode({"channel": channel_id})
+    request = Request(url, headers={"Authorization": "Bearer " + token}, method="GET")
+    active_opener = opener if opener is not None else build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with active_opener.open(request, timeout=5) as response:
+            raw = response.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                return None
+            result = json.loads(raw)
+            return result if isinstance(result, dict) else None
+    except Exception:
+        return None
+
+
 class LightingBridge:
     def __init__(self, config, *, session_env=session_value, client=None, clock=time.monotonic,
-                 wall_clock=time.time, claim_event=persistent_receipt):
+                 wall_clock=time.time, claim_event=persistent_receipt,
+                 channel_info_lookup=None, slack_opener=None, slack_token_provider=slack_bot_token):
         self.session_env, self.clock, self.wall_clock = session_env, clock, wall_clock
         self.claim_event = claim_event
         self.enabled = config.get("LIGHTESOTA_GISKARD_ENABLED") == "1"
         self.team = config.get("LIGHTESOTA_GISKARD_TEAM_ID", "")
         self.channel = config.get("LIGHTESOTA_GISKARD_CHANNEL_ID", "")
+        channel_valid, self.channel_wildcard, self.channels = parse_channels(self.channel)
         self.users = frozenset(x.strip() for x in config.get("LIGHTESOTA_GISKARD_USER_IDS", "").split(",") if x.strip())
-        self.enabled = bool(self.enabled and re.fullmatch(r"T[A-Z0-9]+", self.team)
-                            and re.fullmatch(r"C[A-Z0-9]+", self.channel) and self.users
-                            and all(re.fullmatch(r"[UW][A-Z0-9]+", x) for x in self.users))
+        self.enabled = bool(self.enabled and isinstance(self.team, str)
+                            and re.fullmatch(r"T[A-Z0-9]{2,31}", self.team)
+                            and channel_valid and self.users
+                            and all(re.fullmatch(r"[UW][A-Z0-9]{2,31}", x) for x in self.users))
         self.client = client
         if self.client is None and self.enabled:
             try:
@@ -183,20 +249,52 @@ class LightingBridge:
                                      config.get("LIGHTESOTA_GISKARD_TOKEN", ""))
             except ValueError:
                 self.enabled = False
+        self._channel_info_lookup = channel_info_lookup
+        self._slack_token_provider = slack_token_provider
+        self._slack_opener = slack_opener if slack_opener is not None else build_opener(ProxyHandler({}), NoRedirect())
+        self._channel_cache: dict[str, tuple[bool, float]] = {}
         self._turns: dict[Identity, Turn] = {}
         self._lock = threading.Lock()
         self._context: ContextVar[tuple[Identity, tuple[str, str]] | None] = ContextVar("lightesota_trusted_tool_context", default=None)
+
+    def _is_internal_channel(self, chat_id: str) -> bool:
+        now = self.clock()
+        with self._lock:
+            cached = self._channel_cache.get(chat_id)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+        if self._channel_info_lookup is not None:
+            try:
+                info = self._channel_info_lookup(chat_id)
+            except Exception:
+                return False
+        else:
+            info = fetch_slack_channel_info(chat_id, token_provider=self._slack_token_provider, opener=self._slack_opener)
+        if not isinstance(info, dict) or info.get("ok") is not True:
+            return False
+        allowed = is_internal_slack_channel(info, chat_id)
+        with self._lock:
+            if len(self._channel_cache) >= 1024:
+                self._channel_cache = {k: v for k, v in self._channel_cache.items() if v[1] > now}
+            if len(self._channel_cache) < 1024:
+                self._channel_cache[chat_id] = (allowed, now + CHANNEL_INFO_TTL)
+        return allowed
 
     def identity(self, metadata):
         if not self.enabled or self.client is None:
             return None
         get = self.session_env
+        chat_id = get("HERMES_SESSION_CHAT_ID")
+        user_id = get("HERMES_SESSION_USER_ID")
         if (get("HERMES_SESSION_PLATFORM") != "slack"
                 or get("HERMES_CRON_SESSION")
                 or get("HERMES_SESSION_CHAT_TYPE") not in {"group", "channel", "thread"}
                 or get("HERMES_SESSION_SCOPE_ID") != self.team
-                or get("HERMES_SESSION_CHAT_ID") != self.channel
-                or get("HERMES_SESSION_USER_ID") not in self.users):
+                or not isinstance(chat_id, str)
+                or CHANNEL_ID_RE.fullmatch(chat_id) is None
+                or user_id not in self.users):
+            return None
+        if not self.channel_wildcard and chat_id not in self.channels:
             return None
         session = get("HERMES_SESSION_ID")
         message = get("HERMES_SESSION_MESSAGE_ID")
@@ -205,10 +303,12 @@ class LightingBridge:
                 or metadata.get("session_id") != session
                 or not fresh_slack_message(message, self.wall_clock())):
             return None
+        if self.channel_wildcard and not self._is_internal_channel(chat_id):
+            return None
         # A Slack message is stable across gateway retries/restarts; Hermes session
         # and turn IDs are not. Runtime correlation is checked separately below.
-        digest = hashlib.sha256(json.dumps([self.team, self.channel, get("HERMES_SESSION_USER_ID"), message]).encode()).hexdigest()
-        return Identity(self.team, self.channel, get("HERMES_SESSION_USER_ID"), digest)
+        digest = hashlib.sha256(json.dumps([self.team, chat_id, user_id, message]).encode()).hexdigest()
+        return Identity(self.team, chat_id, user_id, digest)
 
     def before_llm(self, **metadata):
         try:

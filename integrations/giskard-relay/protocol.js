@@ -17,13 +17,23 @@ export const authenticated = (header, token) => {
   const match = typeof header === 'string' && header.length <= 1031 && /^Bearer ([^\s]+)$/i.exec(header);
   return !!match && timingSafeEqual(Buffer.from(hash(match[1]), 'hex'), Buffer.from(hash(token), 'hex'));
 };
+const CHANNEL_ID = /^C[A-Z0-9]{2,31}$/;
+export function parseChannels(raw) {
+  if (typeof raw !== 'string') return { valid: false, wildcard: false, channels: [] };
+  if (raw.trim() === '*') return { valid: true, wildcard: true, channels: [] };
+  const channels = raw.split(',').map(x => x.trim());
+  const valid = channels.length > 0 && channels.length <= 100 && channels.every(c => CHANNEL_ID.test(c));
+  return { valid, wildcard: false, channels: valid ? channels : [] };
+}
 export function configuration(env) {
   const users = (env.GISKARD_RELAY_USER_IDS ?? '').split(',').map(x => x.trim());
+  const channelSpec = parseChannels(env.GISKARD_RELAY_CHANNEL_ID);
   const config = { enabled: env.VERCEL === '1' && env.VERCEL_ENV === 'production' && env.GISKARD_RELAY_ENABLED === '1',
     token: env.GISKARD_RELAY_TOKEN ?? '', connectorToken: env.GISKARD_CONNECTOR_TOKEN ?? '',
-    team: env.GISKARD_RELAY_TEAM_ID, channel: env.GISKARD_RELAY_CHANNEL_ID, users };
+    team: env.GISKARD_RELAY_TEAM_ID, channel: env.GISKARD_RELAY_CHANNEL_ID,
+    channelWildcard: channelSpec.wildcard, channels: channelSpec.channels, users };
   config.valid = tokenValid(config.token) && tokenValid(config.connectorToken) && config.token !== config.connectorToken
-    && /^T[A-Z0-9]{2,31}$/.test(config.team ?? '') && /^C[A-Z0-9]{2,31}$/.test(config.channel ?? '')
+    && /^T[A-Z0-9]{2,31}$/.test(config.team ?? '') && channelSpec.valid
     && users.length <= 100 && users.every(u => /^[UW][A-Z0-9]{2,31}$/.test(u));
   return config;
 }
@@ -31,8 +41,10 @@ export function admission(action, body, config) {
   check(exact(body, action === 'apply' ? ['identity', 'leaseId', 'command'] : action === 'state' ? ['identity', 'requestId'] : ['identity']));
   const i = body.identity;
   check(exact(i, ['teamId', 'channelId', 'userId', 'turnId']) && typeof i.turnId === 'string'
-    && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(i.turnId));
-  check(i.teamId === config.team && i.channelId === config.channel && config.users.includes(i.userId), 'identity_denied', 403);
+    && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(i.turnId)
+    && typeof i.channelId === 'string' && CHANNEL_ID.test(i.channelId));
+  const channelAllowed = config.channelWildcard || config.channels.includes(i.channelId);
+  check(i.teamId === config.team && channelAllowed && config.users.includes(i.userId), 'identity_denied', 403);
   if (action === 'state' && body.requestId !== undefined) check(typeof body.requestId === 'string' && /^[A-Za-z0-9_-]{24}$/.test(body.requestId));
   if (action !== 'apply') return;
   check(typeof body.leaseId === 'string' && /^[A-Za-z0-9_-]{43}$/.test(body.leaseId));

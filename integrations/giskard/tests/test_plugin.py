@@ -1,12 +1,17 @@
 """Offline boundary tests: no Hermes profile, network, or lighting hardware."""
 import concurrent.futures
+import hashlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import sys
 import sqlite3
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1] / "hermes-plugin"
 spec = importlib.util.spec_from_file_location("lightesota_plugin", ROOT / "__init__.py")
@@ -315,6 +320,208 @@ class PluginTests(unittest.TestCase):
         for t in ctx.tools:
             self.assertNotIn("identity", json.dumps(t["schema"]))
             self.assertNotIn("leaseId", json.dumps(t["schema"]))
+
+    def test_channel_config_validation_fails_closed_on_empty_or_malformed(self):
+        too_many = ",".join(f"C{i:04d}" for i in range(101))
+        bad_values = [
+            None, "", "   ", "C1", "C" + "A" * 32, "D01234567", "G01234567",
+            "c01234567", "C01234567,", ",C01234567", "C01234567,*", "*,*", too_many,
+        ]
+        for bad in bad_values:
+            with self.subTest(channel=bad):
+                cfg = dict(CONFIG)
+                if bad is None:
+                    cfg.pop("LIGHTESOTA_GISKARD_CHANNEL_ID", None)
+                else:
+                    cfg["LIGHTESOTA_GISKARD_CHANNEL_ID"] = bad
+                lookups = []
+                bridge = plugin.LightingBridge(
+                    cfg, session_env=lambda k, d="": self.session.get(k, d),
+                    client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+                    claim_event=lambda _: True, channel_info_lookup=lambda c: lookups.append(c),
+                )
+                self.assertFalse(bridge.enabled)
+                bridge.before_llm(turn_id="turn-one", session_id="session-one")
+                result = json.loads(bridge.around_tool(
+                    tool_name="lighting_state", args={}, turn_id="turn-one", session_id="session-one",
+                    next_call=lambda a: bridge.handle("lighting_state", a),
+                ))
+                self.assertFalse(result["ok"])
+                self.assertEqual(lookups, [])
+        self.assertEqual(self.client.calls, [])
+
+    def test_comma_separated_channels_use_live_chat_id_without_slack_lookup(self):
+        second = "C09876543"
+        cfg = {**CONFIG, "LIGHTESOTA_GISKARD_CHANNEL_ID": f"{CHANNEL}, {second}"}
+        lookups = []
+        bridge = plugin.LightingBridge(
+            cfg, session_env=lambda k, d="": self.session.get(k, d),
+            client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+            claim_event=lambda key: self.claims.append(key) or True,
+            channel_info_lookup=lambda cid: lookups.append(cid) or {"ok": True},
+        )
+        self.assertTrue(bridge.enabled)
+        self.assertFalse(bridge.channel_wildcard)
+        self.session["HERMES_SESSION_CHAT_ID"] = second
+        bridge.before_llm(turn_id="turn-one", session_id="session-one")
+        res = json.loads(bridge.around_tool(
+            tool_name="lighting_state", args={}, turn_id="turn-one", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_state", a),
+        ))
+        self.assertTrue(res["ok"])
+        self.assertEqual(lookups, [], "explicit allowlist must not call conversations.info")
+        expected_digest = hashlib.sha256(
+            json.dumps([TEAM, second, USER, self.session["HERMES_SESSION_MESSAGE_ID"]]).encode()
+        ).hexdigest()
+        sent_identity = self.client.calls[-1][1]["identity"]
+        self.assertEqual(sent_identity["channelId"], second)
+        self.assertEqual(sent_identity["turnId"], expected_digest)
+        # Unlisted and non-C channels remain denied.
+        for denied_chat in ("C05555555", "D01234567", "G01234567", "*"):
+            self.session["HERMES_SESSION_CHAT_ID"] = denied_chat
+            denied_res = json.loads(bridge.around_tool(
+                tool_name="lighting_state", args={}, turn_id="turn-one", session_id="session-one",
+                next_call=lambda a: bridge.handle("lighting_state", a),
+            ))
+            self.assertFalse(denied_res["ok"], denied_chat)
+        self.assertEqual(lookups, [])
+
+    def test_wildcard_allows_internal_channels_rejects_external_and_caches_with_ttl(self):
+        cfg = {**CONFIG, "LIGHTESOTA_GISKARD_CHANNEL_ID": "*"}
+        channel_info = {
+            "C0PUB1234": {"ok": True, "channel": {"id": "C0PUB1234", "is_channel": True, "is_group": False, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}},
+            "C0PRV1234": {"ok": True, "channel": {"id": "C0PRV1234", "is_channel": False, "is_group": True, "is_private": True, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}},
+            "C0EXT1234": {"ok": True, "channel": {"id": "C0EXT1234", "is_channel": True, "is_ext_shared": True, "is_shared": True, "is_im": False, "is_mpim": False}},
+            "C0SHR1234": {"ok": True, "channel": {"id": "C0SHR1234", "is_channel": True, "is_ext_shared": False, "is_shared": True, "is_im": False, "is_mpim": False}},
+            "C0PND1234": {"ok": True, "channel": {"id": "C0PND1234", "is_channel": True, "is_pending_ext_shared": True, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}},
+            "C0IM12345": {"ok": True, "channel": {"id": "C0IM12345", "is_channel": True, "is_im": True, "is_mpim": False}},
+            "C0MPM1234": {"ok": True, "channel": {"id": "C0MPM1234", "is_group": True, "is_im": False, "is_mpim": True}},
+            "C0BAD1234": {"ok": True, "channel": {"id": "C0BAD1234", "is_channel": False, "is_group": False}},
+            "C0MIS1234": {"ok": True, "channel": {"id": "C0OTHER99", "is_channel": True, "is_ext_shared": False, "is_shared": False}},
+            "C0FLG1234": {"ok": True, "channel": {"id": "C0FLG1234", "is_channel": True, "is_ext_shared": None}},
+            "C0ERR1234": {"ok": False, "error": "channel_not_found"},
+        }
+        lookups = []
+        def lookup(cid):
+            lookups.append(cid)
+            if cid == "C0EXC1234":
+                raise OSError("slack unreachable")
+            return channel_info[cid]
+
+        bridge = plugin.LightingBridge(
+            cfg, session_env=lambda k, d="": self.session.get(k, d),
+            client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+            claim_event=lambda key: self.claims.append(key) or True,
+            channel_info_lookup=lookup,
+        )
+        self.assertTrue(bridge.enabled)
+        self.assertTrue(bridge.channel_wildcard)
+
+        # Public and private internal channels succeed with live chat_id and cache across before_llm + tool calls.
+        for idx, cid in enumerate(("C0PUB1234", "C0PRV1234")):
+            self.session["HERMES_SESSION_CHAT_ID"] = cid
+            self.session["HERMES_SESSION_MESSAGE_ID"] = f"1234567890.00000{idx + 1}"
+            bridge.before_llm(turn_id=f"turn-{idx}", session_id="session-one")
+            res = json.loads(bridge.around_tool(
+                tool_name="lighting_apply", args={"command": COMMAND}, turn_id=f"turn-{idx}", session_id="session-one",
+                next_call=lambda a: bridge.handle("lighting_apply", a),
+            ))
+            self.assertTrue(res["ok"], cid)
+            expected_digest = hashlib.sha256(
+                json.dumps([TEAM, cid, USER, self.session["HERMES_SESSION_MESSAGE_ID"]]).encode()
+            ).hexdigest()
+            self.assertEqual(self.client.calls[-1][1]["identity"]["channelId"], cid)
+            self.assertEqual(self.client.calls[-1][1]["identity"]["turnId"], expected_digest)
+        self.assertEqual(lookups, ["C0PUB1234", "C0PRV1234"])
+
+        # External/shared/IM/MPIM/malformed/error channels fail closed.
+        for cid in ("C0EXT1234", "C0SHR1234", "C0PND1234", "C0IM12345", "C0MPM1234",
+                    "C0BAD1234", "C0MIS1234", "C0FLG1234", "C0ERR1234", "C0EXC1234"):
+            with self.subTest(denied_channel=cid):
+                self.session["HERMES_SESSION_CHAT_ID"] = cid
+                before_calls = len(self.client.calls)
+                bridge.before_llm(turn_id="turn-denied", session_id="session-one")
+                res = json.loads(bridge.around_tool(
+                    tool_name="lighting_state", args={}, turn_id="turn-denied", session_id="session-one",
+                    next_call=lambda a: bridge.handle("lighting_state", a),
+                ))
+                self.assertFalse(res["ok"])
+                self.assertEqual(len(self.client.calls), before_calls)
+
+        # Definitive deny (C0EXT1234) is cached within TTL; transient error (C0ERR1234) is not cached.
+        self.assertEqual(lookups.count("C0EXT1234"), 1)
+        self.assertEqual(lookups.count("C0ERR1234"), 2)
+        channel_info["C0ERR1234"] = {"ok": True, "channel": {"id": "C0ERR1234", "is_channel": True, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}}
+        self.session["HERMES_SESSION_CHAT_ID"] = "C0ERR1234"
+        self.assertTrue(json.loads(bridge.around_tool(
+            tool_name="lighting_state", args={}, turn_id="turn-recover", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_state", a),
+        ))["ok"])
+
+        # Stale messages, non-C IDs, and foreign actors never trigger conversations.info.
+        before_lookups = len(lookups)
+        for field, value in [("HERMES_SESSION_CHAT_ID", "D01234567"), ("HERMES_SESSION_CHAT_ID", "*"),
+                             ("HERMES_SESSION_SCOPE_ID", "T99999999"), ("HERMES_SESSION_USER_ID", "U99999999"),
+                             ("HERMES_SESSION_CHAT_TYPE", "dm"), ("HERMES_CRON_SESSION", "1"),
+                             ("HERMES_SESSION_MESSAGE_ID", "1234567000.000001")]:
+            self.session = {**SESSION, "HERMES_SESSION_CHAT_ID": "C0NEVER99", field: value}
+            bridge.before_llm(turn_id="turn-blocked", session_id="session-one")
+        self.assertEqual(len(lookups), before_lookups)
+
+        # After TTL (600s) expires, cached allow is re-queried and reflects updated external status.
+        self.session = {**SESSION, "HERMES_SESSION_CHAT_ID": "C0PUB1234"}
+        channel_info["C0PUB1234"] = {"ok": True, "channel": {"id": "C0PUB1234", "is_channel": True, "is_ext_shared": True, "is_shared": True}}
+        self.now += plugin.CHANNEL_INFO_TTL
+        res_after_ttl = json.loads(bridge.around_tool(
+            tool_name="lighting_state", args={}, turn_id="turn-after-ttl", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_state", a),
+        ))
+        self.assertFalse(res_after_ttl["ok"])
+        self.assertEqual(lookups.count("C0PUB1234"), 2)
+
+    def test_slack_conversations_info_http_opener_and_secret_scope_resolution(self):
+        requests_seen = []
+        payload = json.dumps({"ok": True, "channel": {"id": "C0HTTP123", "is_channel": True, "is_ext_shared": False, "is_shared": False, "is_im": False, "is_mpim": False}}).encode()
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                requests_seen.append((req.full_url, req.get_method(), req.get_header("Authorization"), timeout))
+                return io.BytesIO(payload)
+        cfg = {**CONFIG, "LIGHTESOTA_GISKARD_CHANNEL_ID": "*"}
+        self.session["HERMES_SESSION_CHAT_ID"] = "C0HTTP123"
+        bridge = plugin.LightingBridge(
+            cfg, session_env=lambda k, d="": self.session.get(k, d),
+            client=self.client, clock=lambda: self.now, wall_clock=lambda: self.wall_now,
+            claim_event=lambda _: True, slack_opener=FakeOpener(),
+            slack_token_provider=lambda: "xoxb-test-token",
+        )
+        res = json.loads(bridge.around_tool(
+            tool_name="lighting_state", args={}, turn_id="turn-http", session_id="session-one",
+            next_call=lambda a: bridge.handle("lighting_state", a),
+        ))
+        self.assertTrue(res["ok"])
+        self.assertEqual(requests_seen, [("https://slack.com/api/conversations.info?channel=C0HTTP123", "GET", "Bearer xoxb-test-token", 5)])
+
+        # Missing/whitespace token or oversized response fails closed without allowing access.
+        self.assertIsNone(plugin.fetch_slack_channel_info("C0HTTP123", token_provider=lambda: "", opener=FakeOpener()))
+        self.assertIsNone(plugin.fetch_slack_channel_info("C0HTTP123", token_provider=lambda: "xoxb bad", opener=FakeOpener()))
+        class OversizedOpener:
+            def open(self, req, timeout=None):
+                return io.BytesIO(b"x" * (plugin.MAX_BODY + 1))
+        self.assertIsNone(plugin.fetch_slack_channel_info("C0HTTP123", token_provider=lambda: "xoxb-ok", opener=OversizedOpener()))
+
+        # slack_bot_token() uses agent.secret_scope when available, fails closed on scope error, and falls back to os.environ when absent.
+        with mock.patch.dict(os.environ, {"SLACK_BOT_TOKEN": "xoxb-from-env"}, clear=False):
+            with mock.patch.dict(sys.modules, {"agent": None, "agent.secret_scope": None}):
+                self.assertEqual(plugin.slack_bot_token(), "xoxb-from-env")
+            fake_agent = types.ModuleType("agent")
+            fake_scope = types.ModuleType("agent.secret_scope")
+            fake_scope.get_secret = lambda name, default="": "xoxb-from-scope" if name == "SLACK_BOT_TOKEN" else default
+            fake_agent.secret_scope = fake_scope
+            with mock.patch.dict(sys.modules, {"agent": fake_agent, "agent.secret_scope": fake_scope}):
+                self.assertEqual(plugin.slack_bot_token(), "xoxb-from-scope")
+            fake_scope.get_secret = lambda name, default="": (_ for _ in ()).throw(RuntimeError("unscoped"))
+            with mock.patch.dict(sys.modules, {"agent": fake_agent, "agent.secret_scope": fake_scope}):
+                self.assertEqual(plugin.slack_bot_token(), "")
 
 
 if __name__ == "__main__":

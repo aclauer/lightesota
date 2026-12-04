@@ -43,7 +43,8 @@ async function endpoint(t: TestContext, handle: http.RequestListener) {
 }
 
 async function harness(t: TestContext, hook?: (action: string, deliver: () => Promise<any>) => Promise<any>, timing?: { now: () => number; sleep: (ms: number, signal: AbortSignal) => Promise<void> },
-  cloudHook?: (route: string, data: any, deliver: () => Promise<any>) => Promise<any>, inference?: typeof fetch) {
+  cloudHook?: (route: string, data: any, deliver: () => Promise<any>) => Promise<any>, inference?: typeof fetch, channelConfig = env.GISKARD_RELAY_CHANNEL_ID) {
+  const relayEnv = { ...env, GISKARD_RELAY_CHANNEL_ID: channelConfig };
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "giskard-bridge-")); config.dataDir = directory;
   const library = new Library(), rig = defaultRig(), settings = defaultSettings();
   const show = new ShowController(library, () => rig, () => settings); show.engine.setRig(rig);
@@ -53,9 +54,9 @@ async function harness(t: TestContext, hook?: (action: string, deliver: () => Pr
     onPatternSaved: (id, live) => { if (live !== false) show.patternUpdated(id); } }, () => {}, { hermes: { fetch: inference } }) : { cancelAll() { stops++; } };
   const ctx = { show, rigFile: { get: () => rig }, agent };
   app.use("/api/integrations/giskard", createGiskardRouter(ctx, { relayGate: gate, now: timing?.now, audit() {}, policy: { preview: true, commissioned: false },
-    env: { LIGHTESOTA_GISKARD_ENABLED: "1", LIGHTESOTA_GISKARD_TOKEN: token, LIGHTESOTA_GISKARD_TEAM_ID: env.GISKARD_RELAY_TEAM_ID,
-      LIGHTESOTA_GISKARD_CHANNEL_ID: env.GISKARD_RELAY_CHANNEL_ID, LIGHTESOTA_GISKARD_USER_IDS: env.GISKARD_RELAY_USER_IDS } }));
-  const backend = await endpoint(t, app), store = new Store(), relay = await endpoint(t, handler({ store, env, now: timing?.now }));
+    env: { LIGHTESOTA_GISKARD_ENABLED: "1", LIGHTESOTA_GISKARD_TOKEN: token, LIGHTESOTA_GISKARD_TEAM_ID: relayEnv.GISKARD_RELAY_TEAM_ID,
+      LIGHTESOTA_GISKARD_CHANNEL_ID: relayEnv.GISKARD_RELAY_CHANNEL_ID, LIGHTESOTA_GISKARD_USER_IDS: relayEnv.GISKARD_RELAY_USER_IDS } }));
+  const backend = await endpoint(t, app), store = new Store(), relay = await endpoint(t, handler({ store, env: relayEnv, now: timing?.now }));
   const connectorConfig = { origin: "https://fixed-test.invalid", token: env.GISKARD_CONNECTOR_TOKEN, backendToken: token, port: backend.port, dataDir: directory };
   const counts: Record<string, number> = {};
   const connector = new GiskardConnector(connectorConfig, new ReceiptLedger(directory), gate,
@@ -127,6 +128,19 @@ test(`vertical bridge (${sockets ? "loopback sockets" : "Node HTTP streams"}): a
   assert.equal((await h.call("lease", body("pre-stop"))).status, 409);
   assert.equal((await h.call("apply", { ...body("pre-stop"), leaseId: pending.body.leaseId, command })).status, 409);
   assert.deepEqual(h.counts, { state: 1, lease: 2, apply: 1, stop: 1 });
+});
+
+test("wildcard channel configuration flows end-to-end across multiple channels while rejecting DMs and foreign users", async t => {
+  const h = await harness(t, undefined, undefined, undefined, undefined, "*");
+  const ch1 = { identity: { ...body("ch1").identity, channelId: "C0CB4RFQ55Y" } };
+  const ch2 = { identity: { ...body("ch2").identity, channelId: "C0OTHERCHAN" } };
+  assert.equal((await h.call("state", ch1)).status, 200);
+  const lease2 = await h.call("lease", ch2);
+  assert.equal(lease2.status, 200);
+  assert.equal((await h.call("apply", { ...ch2, leaseId: lease2.body.leaseId, command: { kind: "set_lights", fixtureIds: ["w1"], brightness: 25 } })).status, 200);
+  assert.equal((await h.call("state", { identity: { ...ch1.identity, channelId: "D01234567" } })).status, 400);
+  assert.equal((await h.call("state", { identity: { ...ch2.identity, userId: "UOTHER" } })).status, 403);
+  assert.deepEqual(h.counts, { state: 1, lease: 1, apply: 1 });
 });
 
 test("uncertain apply after actual effect is never retried, including connector/backend restart receipts", async t => {

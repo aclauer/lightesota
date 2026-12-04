@@ -40,6 +40,43 @@ test('auth, allowlist, production gate and exact raw paths precede all storage',
   assert.equal(allowed.status, 200); assert.equal(allowed.headers['access-control-allow-origin'], undefined);
 });
 
+test('channel configuration supports wildcard and comma-separated allowlists and fails closed on invalid config or IDs', async () => {
+  const tooMany = Array.from({ length: 101 }, (_, i) => `C${String(i).padStart(4, '0')}`).join(',');
+  for (const bad of [undefined, '', '   ', 'C1', `C${'A'.repeat(32)}`, 'DTEST123', 'GTEST123', 'ctest123', 'CTEST123,', ',CTEST123', 'CTEST123,*', '*,*', tooMany]) {
+    const store = new Store(), handle = handler({ store, env: { ...env, GISKARD_RELAY_CHANNEL_ID: bad } });
+    assert.equal(configuration({ ...env, GISKARD_RELAY_CHANNEL_ID: bad }).valid, false, String(bad));
+    const res = await memoryHttp(handle);
+    assert.equal(res.status, 503, String(bad));
+    assert.equal(res.body.code, 'not_configured');
+    assert.equal(store.reads, 0);
+  }
+
+  const listConfig = configuration({ ...env, GISKARD_RELAY_CHANNEL_ID: 'CTEST123, CSECOND99' });
+  assert.equal(listConfig.valid, true);
+  assert.equal(listConfig.channelWildcard, false);
+  admission('state', { identity: { ...identity, channelId: 'CTEST123' } }, listConfig);
+  admission('state', { identity: { ...identity, channelId: 'CSECOND99' } }, listConfig);
+  assert.throws(() => admission('state', { identity: { ...identity, channelId: 'COTHER99' } }, listConfig), err => err.status === 403 && err.code === 'identity_denied');
+  for (const invalidChannel of ['DTEST123', 'GTEST123', '*', 'C1', '', 123, `C${'A'.repeat(32)}`]) {
+    assert.throws(() => admission('state', { identity: { ...identity, channelId: invalidChannel } }, listConfig), err => err.status === 400 && err.code === 'invalid_request');
+  }
+
+  const wildConfig = configuration({ ...env, GISKARD_RELAY_CHANNEL_ID: '*' });
+  assert.equal(wildConfig.valid, true);
+  assert.equal(wildConfig.channelWildcard, true);
+  admission('state', { identity: { ...identity, channelId: 'CTEST123' } }, wildConfig);
+  admission('state', { identity: { ...identity, channelId: 'COTHER99' } }, wildConfig);
+  for (const invalidChannel of ['DTEST123', 'GTEST123', '*', 'C1', '', null, `C${'A'.repeat(32)}`]) {
+    assert.throws(() => admission('state', { identity: { ...identity, channelId: invalidChannel } }, wildConfig), err => err.status === 400 && err.code === 'invalid_request');
+  }
+  const store = new Store(), wildHandle = handler({ store, env: { ...env, GISKARD_RELAY_CHANNEL_ID: '*' } });
+  for (const override of [{ userId: 'UOTHER' }, { teamId: 'TOTHER' }]) {
+    assert.equal((await memoryHttp(wildHandle, { body: { identity: { ...identity, channelId: 'COTHER99', ...override } } })).status, 403);
+  }
+  assert.equal((await memoryHttp(wildHandle, { body: { identity: { ...identity, channelId: 'DTEST123' } } })).status, 400);
+  assert.equal(store.reads, 0); assert.equal(store.writes, 0);
+});
+
 test('strict bodies, 8192-byte cap, compression and command schema fail before storage', async () => {
   const store = new Store(), handle = handler({ store, env });
   for (const input of [{ raw: '{secret' }, { raw: '[]' }, { body: { identity, prompt: 'secret' } },
