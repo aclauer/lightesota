@@ -68,7 +68,7 @@ export class HueBridge {
   /** PSK for Entertainment streaming, returned only by a pairing that asked for it. */
   clientKey = "";
   streamState: "off" | "starting" | "on" | "stopping" = "off";
-  private stream: { socket: Awaited<ReturnType<typeof connectStream>>; area: StreamArea; lights: string; seq: number } | null = null;
+  private stream: { socket: Awaited<ReturnType<typeof connectStream>>; area: StreamArea; lights: string; seq: number; watch: NodeJS.Timeout } | null = null;
   private streamEpoch = 0;
   private streamRetryAt = 0;
   lightCount = 0;
@@ -169,14 +169,23 @@ export class HueBridge {
       if (stale()) { closeStream(socket); await this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${area.id}`, { action: "stop" }).catch(() => {}); return; }
       const lost = (why: string) => {
         if (this.stream?.socket !== socket) return;
+        clearInterval(this.stream.watch); closeStream(socket);
         this.stream = null; this.streamState = "off"; this.streamRetryAt = Date.now() + 10_000; this.lastSent.clear();
         this.lastError = `Hue streaming stopped: ${why}`;
       };
       socket.on("close", () => lost("the bridge closed the connection"));
       socket.on("error", (e: Error) => lost(e.message));
+      // UDP has no hang-up: if the Hue app or another sync app takes the area over, packets just
+      // stop landing. Check the area every 10 s and restart the stream when it is no longer ours.
+      const areaId = area.id;
+      const watch = setInterval(() => {
+        this.callV2("GET", `/clip/v2/resource/entertainment_configuration/${areaId}`, undefined, 4000)
+          .then((data) => { if ((data as { status?: string }[])[0]?.status !== "active") lost("the bridge ended the stream (another app may have taken the strips)"); })
+          .catch(() => { /* A missed check is retried; real outages surface as socket errors. */ });
+      }, 10_000);
       // Drop queued per-light updates so a late one cannot land on top of the stream.
       this.cancelPending();
-      this.stream = { socket, area, lights: key, seq: 0 };
+      this.stream = { socket, area, lights: key, seq: 0, watch };
       this.streamState = "on"; this.connected = true; this.lastError = undefined;
     } catch (e) {
       // Leave no half-started area holding the strips (e.g. the handshake failed after "start").
@@ -196,6 +205,7 @@ export class HueBridge {
     // A start still in flight sees the new epoch and tears itself down.
     if (!s) { this.streamState = "off"; return; }
     this.streamState = "stopping";
+    clearInterval(s.watch);
     try {
       closeStream(s.socket);
       await this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${s.area.id}`, { action: "stop" }, 2000);

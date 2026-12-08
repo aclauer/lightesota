@@ -5,7 +5,7 @@ import { defaultLasersState, engineFixtures } from "../../../shared/src/index.js
 import { defaultRig, defaultSettings } from "../defaults.js";
 import type { Engine, EngineFrame } from "../engine/engine.js";
 import type { HueBridge } from "./hue.js";
-import { AREA_NAME, channelColors, ensureArea, sample, streamPackets, type StreamColors } from "./hue-stream.js";
+import { AREA_NAME, areaLayout, channelColors, ensureArea, sample, streamPackets, type StreamColors } from "./hue-stream.js";
 import { OutputManager } from "./output.js";
 
 const AREA_ID = "bed8e1fb-867e-4099-b93d-e27b7bba1425";
@@ -42,7 +42,8 @@ test("channels sample strip points by position and average shared members", () =
 
 function fakeBridge(areas: unknown[]) {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
-  const seg7 = { segments: Array.from({ length: 7 }, (_, i) => ({ start: i, length: 1 })) };
+  // A Flux strip's segment table: the middle three are twice as long as the end ones.
+  const seg7 = { segments: [[0, 3], [3, 3], [6, 6], [12, 6], [18, 6], [24, 3], [27, 3]].map(([start, length]) => ({ start, length })) };
   const lights = [{ id: "l1", id_v1: "/lights/1", owner: { rid: "d1", rtype: "device" } }, { id: "l2", id_v1: "/lights/2", owner: { rid: "d2", rtype: "device" } }, { id: "l3", id_v1: "/lights/3", owner: { rid: "d3", rtype: "device" } }];
   const services = [
     { id: "e1", owner: { rid: "d1", rtype: "device" }, renderer: true, segments: seg7 },
@@ -60,24 +61,43 @@ function fakeBridge(areas: unknown[]) {
       const channels = locs.flatMap((l, k) => [[0, 1], [2, 3, 4], [5, 6]].map((idx, j) => ({ channel_id: k * 3 + j, members: idx.map((index) => ({ service: { rid: l.service.rid, rtype: "entertainment" }, index })) })));
       areas.push({ id: AREA_ID, metadata: { name: AREA_NAME }, status: "inactive", channels, locations: body && (body as { locations: unknown }).locations });
     }
+    if (method === "PUT" && (body as { locations?: unknown }).locations) (areas.find((a) => (a as { id: string }).id === AREA_ID) as { locations: unknown }).locations = (body as { locations: unknown }).locations;
     return [];
   };
   return { v2, calls };
 }
 
-test("ensureArea creates one row per streamable strip and maps channels to strip positions", async () => {
-  const { v2, calls } = fakeBridge([{ id: "other", metadata: { name: "Music area" }, channels: [] }]);
-  const area = await ensureArea(v2, ["1", "2", "3"]); // light 3 has no entertainment service
-  const post = calls.find((c) => c.method === "POST")!.body as { configuration_type: string; locations: { service_locations: { service: { rid: string }; positions: { y: number }[] }[] } };
+test("layout gives five strips 14 unshared anchors: one row each, the front top split 3 + 2", () => {
+  const l = areaLayout(5).map((pts) => pts.map((p) => [p.x, p.y, p.z]));
+  assert.deepEqual(l, [
+    [[-1, 1, 1], [0.05, 1, 1]], [[-1, 1, 0], [1, 1, 0]], [[-1, 1, -1], [1, 1, -1]], [[-1, -1, 0], [1, -1, 0]], [[0.15, 1, 1], [1, 1, 1]],
+  ]);
+  assert.deepEqual(areaLayout(2)[0], [{ x: -1, y: 1, z: 1 }, { x: 1, y: 1, z: 1 }], "fewer strips keep whole rows");
+  assert.equal(areaLayout(7).length, 7);
+});
+
+test("ensureArea creates the area, maps channels to segment middles, and re-lays out an old placement", async () => {
+  const { v2, calls } = fakeBridge([
+    { id: "other", metadata: { name: "Music area" }, channels: [] },
+  ]);
+  const area = await ensureArea(v2, ["2", "1", "3"]); // light 3 has no entertainment service
+  const post = calls.find((c) => c.method === "POST")!.body as { configuration_type: string; locations: { service_locations: { service: { rid: string }; positions: { y: number; z: number }[] }[] } };
   assert.equal(post.configuration_type, "3dspace");
-  assert.deepEqual(post.locations.service_locations.map((l) => [l.service.rid, l.positions[0].y]), [["e1", 1], ["e2", -1]]);
+  assert.deepEqual(post.locations.service_locations.map((l) => [l.service.rid, l.positions[0].y, l.positions[0].z]), [["e1", 1, 1], ["e2", 1, 0]]);
   assert.equal(area.id, AREA_ID);
-  assert.deepEqual(area.channels[0], { id: 0, members: [{ lightId: "1", t: 0 }, { lightId: "1", t: 1 / 6 }] });
-  assert.deepEqual(area.channels[5].members.map((m) => [m.lightId, m.t]), [["2", 5 / 6], ["2", 1]]);
-  // A second start reuses the area as long as it holds the same strips.
+  assert.deepEqual(area.channels[0], { id: 0, members: [{ lightId: "1", t: 1.5 / 30 }, { lightId: "1", t: 4.5 / 30 }] });
+  assert.deepEqual(area.channels[1].members.map((m) => m.t), [9 / 30, 15 / 30, 21 / 30]);
+  assert.deepEqual(area.channels[5].members.map((m) => [m.lightId, m.t]), [["2", 25.5 / 30], ["2", 28.5 / 30]]);
+  // Same strips in the same places: reused without writes, whatever order the rig lists them in.
   calls.length = 0;
-  await ensureArea(v2, ["2", "1"]);
+  await ensureArea(v2, ["1", "2"]);
   assert.ok(calls.every((c) => c.method === "GET"));
+  // An active area in an older placement is stopped and moved.
+  const live = (await v2("GET", "/clip/v2/resource/entertainment_configuration") as { id: string; status: string; locations: { service_locations: { positions: { y: number }[] }[] } }[]).find((a) => a.id === AREA_ID)!;
+  live.status = "active"; live.locations.service_locations[0].positions[0].y = 0.5;
+  calls.length = 0;
+  await ensureArea(v2, ["1", "2"]);
+  assert.deepEqual(calls.filter((c) => c.method === "PUT").map((c) => Object.keys(c.body as object)[0]), ["action", "locations"]);
   await assert.rejects(ensureArea(v2, ["3"]), /none of the rig's Hue lights can stream/);
 });
 
