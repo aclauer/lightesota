@@ -305,6 +305,8 @@ export interface HueSettings {
   enabled: boolean;
   bridgeIp: string;
   username: string;   // app key from pairing
+  /** Entertainment streaming key from pairing (hex PSK); empty until paired with this version. */
+  clientKey: string;
   /** Max commands per second sent to the bridge. */
   rateHz: number;
 }
@@ -359,7 +361,7 @@ export interface OutputStatus {
   control?: { preview: boolean; commissioned: boolean; hazeCommissioned: boolean; hazeDisabledReason: string | null; physicalState: "unverified"; authority: "lightesota" };
   artnet: { sending: boolean; fps: number; lastSentAt: number; frames: number; error?: string };
   upstream: { listening: boolean; lastFrameAt: number; from: string; frames: number };
-  hue: { connected: boolean; lights: number; lastError?: string };
+  hue: { connected: boolean; lights: number; streaming?: boolean; lastError?: string };
   engine: { fps: number; patternError?: string; restarts: number };
   agent?: AgentProviderStatus;
   /** Legacy compatibility only. Provider connectivity is reported by agent.state. */

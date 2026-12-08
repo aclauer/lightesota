@@ -94,6 +94,7 @@ test("gradient folding retains point order and Stop/blackout zero strips despite
   const output = new OutputManager(engine, settings, rig, () => control);
   const operations: Array<{ kind: string; colors?: [number, number, number][]; dim?: number }> = [];
   output.hue = {
+    canStream: false, streamState: "off",
     cancelPending() { operations.push({ kind: "cancel" }); },
     setColor() { throw new Error("fake ordinary light failure"); },
     setGradient(_id: string, colors: [number, number, number][], dim: number) { operations.push({ kind: "gradient", colors, dim }); },

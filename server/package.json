@@ -15,6 +15,7 @@
     "@lightesota/shared": "*",
     "express": "^4.21.2",
     "nanoid": "^5.0.9",
+    "node-dtls-client": "2.0.3",
     "ws": "^8.18.0"
   },
   "devDependencies": {

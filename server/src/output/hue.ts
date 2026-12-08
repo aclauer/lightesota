@@ -2,6 +2,7 @@ import https from "node:https";
 import type { PeerCertificate } from "node:tls";
 import type { HueLightInfo } from "../../../shared/src/index.js";
 import { requirePhysicalOutput } from "./policy.js";
+import { channelColors, closeStream, connectStream, ensureArea, streamPackets, type StreamArea, type StreamColors } from "./hue-stream.js";
 
 /**
  * Signify's private CA for Hue bridges, as published in the Hue developer documentation. Bridges
@@ -49,7 +50,11 @@ function hueRequest(ip: string, method: string, path: string, body: unknown, exp
   });
 }
 
-/** Hue Bridge client with v1 pairing/colors, v2 gradients and a rate-limited updater. */
+/**
+ * Hue Bridge client with v1 pairing/colors, v2 gradients and a rate-limited updater, plus
+ * Entertainment API streaming (every light's segments in one message per frame) once paired with a
+ * client key.
+ */
 export class HueBridge {
   private queue = new Map<string, { xy: [number, number]; bri: number; on: boolean; points?: [number, number][] }>();
   private lastSent = new Map<string, { xy: [number, number]; bri: number; on: boolean; points?: [number, number][]; at: number }>();
@@ -60,6 +65,12 @@ export class HueBridge {
   private pending = new Set<AbortController>();
   lastError: string | undefined;
   connected = false;
+  /** PSK for Entertainment streaming, returned only by a pairing that asked for it. */
+  clientKey = "";
+  streamState: "off" | "starting" | "on" | "stopping" = "off";
+  private stream: { socket: Awaited<ReturnType<typeof connectStream>>; area: StreamArea; lights: string; seq: number } | null = null;
+  private streamEpoch = 0;
+  private streamRetryAt = 0;
   lightCount = 0;
 
   /** Learned from /api/0/config on the first request; every later request must present a certificate for it. */
@@ -106,12 +117,90 @@ export class HueBridge {
     return m;
   }
 
-  async pair(): Promise<string> {
+  /** Pair (the bridge's link button must have been pressed in the last 30 s); also asks for a streaming key. */
+  async pair(): Promise<{ username: string; clientKey: string }> {
     requirePhysicalOutput();
-    const body = (await this.call("POST", "/api", { devicetype: "lightesota#server" })) as Array<{ success?: { username: string }; error?: { type: number; description: string } }>;
+    const body = (await this.call("POST", "/api", { devicetype: "lightesota#server", generateclientkey: true })) as Array<{ success?: { username: string; clientkey?: string }; error?: { type: number; description: string } }>;
     const first = body[0];
-    if (first?.success?.username) { this.username = first.success.username; return this.username; }
+    if (first?.success?.username) {
+      this.username = first.success.username;
+      this.clientKey = first.success.clientkey ?? "";
+      return { username: this.username, clientKey: this.clientKey };
+    }
     throw new Error(first?.error?.description ?? "unexpected bridge response");
+  }
+
+  get canStream() { return !!(this.username && this.clientKey); }
+  /** Lights the live stream drives; everything else keeps using the rate-limited updater. */
+  get streamedLights(): Set<string> {
+    return new Set(this.stream?.area.channels.flatMap((c) => c.members.map((m) => m.lightId)) ?? []);
+  }
+
+  /**
+   * Keep a stream running to exactly these lights. Returns true when it is live; while it starts
+   * (or after a failure, retried every 10 s) the caller keeps using the rate-limited updater.
+   */
+  streamTo(lightIds: string[]): boolean {
+    requirePhysicalOutput();
+    const key = [...lightIds].sort().join(",");
+    if (this.streamState === "on" && this.stream?.lights === key) return true;
+    if (this.streamState === "on") void this.stopStream();
+    else if (this.streamState === "off" && Date.now() >= this.streamRetryAt) void this.startStream(lightIds, key);
+    return false;
+  }
+
+  sendStream(colors: StreamColors) {
+    requirePhysicalOutput();
+    const s = this.stream;
+    if (!s) return;
+    for (const packet of streamPackets(s.area.id, s.seq++, channelColors(s.area.channels, colors))) s.socket.send(packet);
+  }
+
+  private async startStream(lightIds: string[], key: string) {
+    this.streamState = "starting";
+    const epoch = this.streamEpoch;
+    const stale = () => epoch !== this.streamEpoch;
+    let area: StreamArea | null = null;
+    try {
+      area = await ensureArea((method, path, body) => this.callV2(method, path, body), lightIds);
+      if (stale()) return;
+      await this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${area.id}`, { action: "start" });
+      const socket = await connectStream(this.ip, this.username, this.clientKey);
+      if (stale()) { closeStream(socket); await this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${area.id}`, { action: "stop" }).catch(() => {}); return; }
+      const lost = (why: string) => {
+        if (this.stream?.socket !== socket) return;
+        this.stream = null; this.streamState = "off"; this.streamRetryAt = Date.now() + 10_000; this.lastSent.clear();
+        this.lastError = `Hue streaming stopped: ${why}`;
+      };
+      socket.on("close", () => lost("the bridge closed the connection"));
+      socket.on("error", (e: Error) => lost(e.message));
+      // Drop queued per-light updates so a late one cannot land on top of the stream.
+      this.cancelPending();
+      this.stream = { socket, area, lights: key, seq: 0 };
+      this.streamState = "on"; this.connected = true; this.lastError = undefined;
+    } catch (e) {
+      // Leave no half-started area holding the strips (e.g. the handshake failed after "start").
+      if (area) void this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${area.id}`, { action: "stop" }).catch(() => {});
+      if (stale()) return;
+      this.streamState = "off"; this.streamRetryAt = Date.now() + 10_000;
+      this.lastError = `Hue streaming unavailable: ${(e as Error).message}`;
+    }
+  }
+
+  /** End the stream and hand the lights back to the per-light updater, the Hue app and the dial. */
+  async stopStream() {
+    this.streamEpoch++;
+    if (this.streamState === "off" || this.streamState === "stopping") return;
+    const s = this.stream;
+    this.stream = null;
+    // A start still in flight sees the new epoch and tears itself down.
+    if (!s) { this.streamState = "off"; return; }
+    this.streamState = "stopping";
+    try {
+      closeStream(s.socket);
+      await this.callV2("PUT", `/clip/v2/resource/entertainment_configuration/${s.area.id}`, { action: "stop" }, 2000);
+    } catch (e) { this.lastError = `Hue streaming stop: ${(e as Error).message}`; }
+    finally { this.streamState = "off"; this.lastSent.clear(); }
   }
 
   async listLights(): Promise<HueLightInfo[]> {
@@ -160,11 +249,13 @@ export class HueBridge {
     for (const controller of this.pending) controller.abort();
     this.pending.clear();
   }
-  stop() { if (this.timer) clearInterval(this.timer); this.timer = null; this.cancelPending(); }
+  stop() { if (this.timer) clearInterval(this.timer); this.timer = null; this.cancelPending(); void this.stopStream(); }
 
   private async flushOne() {
     requirePhysicalOutput();
     if (!this.username) return;
+    // Lights coming off a stream get their next command only once the bridge has ended it.
+    if (this.streamState === "stopping") return;
     // Pick the queued light whose change is largest / oldest.
     let bestId: string | null = null, bestScore = -1;
     const now = Date.now();

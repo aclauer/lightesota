@@ -43,7 +43,7 @@ test("Stop zeros stale DMX and Hue frames even when another output or preview su
   let packet: number[] = [], hueDim = -1, cancelled = false;
   // Inject in-memory transports only; the real process transports remain vetoed.
   (output as any).sender = {send(_u: number, data: Uint8Array) {packet=Array.from(data);throw new Error("fake sender failure");}};
-  output.hue = {cancelPending(){cancelled=true;},setColor(_id:string,_r:number,_g:number,_b:number,dim:number){hueDim=dim;}} as unknown as HueBridge;
+  output.hue = {streamState:"off",cancelPending(){cancelled=true;},setColor(_id:string,_r:number,_g:number,_b:number,dim:number){hueDim=dim;}} as unknown as HueBridge;
   output.onDmx=()=>{throw new Error("fake disconnected subscriber");};
   const frame: EngineFrame={t:0,fixtures:rig.fixtures,values:new Float32Array(rig.fixtures.length*8).fill(1),colors:[]};
   assert.doesNotThrow(()=>engine.emit("frame",frame));

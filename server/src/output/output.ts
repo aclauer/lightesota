@@ -49,7 +49,10 @@ export class OutputManager {
     // Hue
     if (!OUTPUT_VETO && settings.hue.enabled && settings.hue.bridgeIp) {
       if (!this.hue || this.hue.ip !== settings.hue.bridgeIp) { this.hue?.stop(); this.hue = new HueBridge(settings.hue.bridgeIp, settings.hue.username, settings.hue.rateHz); }
+      // New credentials (a fresh pairing) restart any stream under them.
+      if (this.hue.username !== settings.hue.username || this.hue.clientKey !== settings.hue.clientKey) void this.hue.stopStream();
       this.hue.username = settings.hue.username;
+      this.hue.clientKey = settings.hue.clientKey;
       this.hue.rateHz = settings.hue.rateHz;
     } else { this.hue?.stop(); this.hue = null; }
   }
@@ -66,6 +69,7 @@ export class OutputManager {
     }
     if (this.released) {
       // Release stops sending. Legacy senders are never merged or passed through.
+      if (this.hue && this.hue.streamState !== "off") void this.hue.stopStream();
       return;
     }
     const buf = this.universe;
@@ -82,37 +86,57 @@ export class OutputManager {
     try { this.onDmx?.(u, buf); } catch { /* A disconnected preview subscriber cannot block other outputs. */ }
     // Hue
     const muted = !!(control.blackout || control.stopped);
-    if (this.hue && this.settings.hue.enabled && this.settings.hue.username && (barrier || muted !== this.lastMuted || Date.now() - this.lastHueAt > 100)) {
-      this.lastHueAt = Date.now();
-      if (muted && !this.lastMuted) {
-        try { this.hue.cancelPending(); } catch (e) { this.hue.lastError = (e as Error).message; }
-      }
-      const gradients = new Map<string, { colors: [number, number, number][]; dim: number; n: number }>();
-      for (let i = 0; i < frame.fixtures.length; i++) {
-        const f = frame.fixtures[i];
-        if (!f.hueLightId) continue;
-        const p = findProfile(f.profileId, this.rig.customProfiles);
-        if (!p || p.transport !== "hue") continue;
-        const o = i * OUT_STRIDE;
-        const v = frame.values;
-        const w = v[o + 3];
-        const rgb: [number, number, number] = [Math.min(1, v[o] + w), Math.min(1, v[o + 1] + w), Math.min(1, v[o + 2] + w)];
-        if (f.segments && f.segment !== undefined) {
-          // Gradient strip point: collect, send once per strip below.
-          const g = gradients.get(f.hueLightId) ?? { colors: new Array(f.segments).fill([0, 0, 0]), dim: 0, n: 0 };
-          g.colors[f.segment] = rgb; g.dim += muted ? 0 : v[o + 6]; g.n++;
-          gradients.set(f.hueLightId, g);
-          continue;
-        }
-        try { this.hue.setColor(f.hueLightId, rgb[0], rgb[1], rgb[2], muted ? 0 : v[o + 6]); }
-        catch (e) { this.hue.lastError = `Hue output failed: ${(e as Error).message}`; }
-      }
-      for (const [id, g] of gradients) {
-        try { this.hue.setGradient(id, g.colors, g.n ? g.dim / g.n : 0); }
-        catch (e) { this.hue.lastError = `Hue output failed: ${(e as Error).message}`; }
-      }
-    }
+    if (this.hue && this.settings.hue.enabled && this.settings.hue.username) this.outputHue(frame, muted, barrier);
     this.lastMuted = muted;
+  }
+
+  /**
+   * Streaming sends every frame to all streamable lights at once, with each segment's own color and
+   * brightness. Stop/blackout ends the stream so the per-light updater can switch the lights off and
+   * the Hue app and dial work again. Lights that cannot stream get rate-limited per-light commands.
+   */
+  private outputHue(frame: EngineFrame, muted: boolean, barrier: boolean) {
+    const hue = this.hue!;
+    const lights = new Map<string, { colors: [number, number, number][]; dims: number[]; gradient: boolean }>();
+    for (let i = 0; i < frame.fixtures.length; i++) {
+      const f = frame.fixtures[i];
+      if (!f.hueLightId) continue;
+      const p = findProfile(f.profileId, this.rig.customProfiles);
+      if (!p || p.transport !== "hue") continue;
+      const o = i * OUT_STRIDE;
+      const v = frame.values;
+      const w = v[o + 3];
+      const rgb: [number, number, number] = [Math.min(1, v[o] + w), Math.min(1, v[o + 1] + w), Math.min(1, v[o + 2] + w)];
+      const dim = muted ? 0 : v[o + 6];
+      if (f.segments && f.segment !== undefined) {
+        // Gradient strip point: collect, one command per strip.
+        const g = lights.get(f.hueLightId) ?? { colors: new Array(f.segments).fill([0, 0, 0]), dims: new Array(f.segments).fill(0), gradient: true };
+        g.colors[f.segment] = rgb; g.dims[f.segment] = dim;
+        lights.set(f.hueLightId, g);
+      } else lights.set(f.hueLightId, { colors: [rgb], dims: [dim], gradient: false });
+    }
+    let streamed = new Set<string>();
+    if (muted) { if (hue.streamState !== "off") void hue.stopStream(); }
+    else if (hue.canStream) {
+      try {
+        if (hue.streamTo([...lights.keys()])) {
+          hue.sendStream(new Map([...lights].map(([id, l]) => [id, l.colors.map((c, k) => c.map((x) => x * l.dims[k]) as [number, number, number])])));
+          streamed = hue.streamedLights;
+        }
+      } catch (e) { hue.lastError = `Hue streaming failed: ${(e as Error).message}`; }
+    }
+    if (!(barrier || muted !== this.lastMuted || Date.now() - this.lastHueAt > 100)) return;
+    this.lastHueAt = Date.now();
+    if (muted && !this.lastMuted) {
+      try { hue.cancelPending(); } catch (e) { hue.lastError = (e as Error).message; }
+    }
+    for (const [id, l] of lights) {
+      if (streamed.has(id)) continue;
+      try {
+        if (l.gradient) hue.setGradient(id, l.colors, l.dims.reduce((a, b) => a + b, 0) / l.dims.length);
+        else hue.setColor(id, l.colors[0][0], l.colors[0][1], l.colors[0][2], l.dims[0]);
+      } catch (e) { hue.lastError = `Hue output failed: ${(e as Error).message}`; }
+    }
   }
 
   /**
@@ -158,7 +182,7 @@ export class OutputManager {
     return {
       artnet: { sending: !!this.sender && !this.released, fps: this.fps, lastSentAt: this.sender?.lastSentAt ?? 0, frames: this.sender?.frames ?? 0, error: this.outputError ?? this.sender?.error },
       upstream: { listening: false, lastFrameAt: 0, from: "", frames: 0 },
-      hue: { connected: this.hue?.connected ?? false, lights: this.hue?.lightCount ?? 0, lastError: this.hue?.lastError },
+      hue: { connected: this.hue?.connected ?? false, lights: this.hue?.lightCount ?? 0, streaming: this.hue?.streamState === "on", lastError: this.hue?.lastError },
       engine: { fps: this.engineStatus.fps, patternError: this.engineStatus.patternError, restarts: this.engineStatus.restarts },
       hasApiKey,
       control: { preview: PREVIEW, commissioned: OUTPUT_COMMISSIONED && !PREVIEW, hazeCommissioned: !HAZE_VETO, hazeDisabledReason: HAZE_DISABLED_REASON, physicalState: "unverified", authority: "lightesota" },

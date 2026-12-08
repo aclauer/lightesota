@@ -98,9 +98,9 @@ export function SettingsView() {
                 <label className="field" style={{ width: 110 }}><span>Updates/s</span><input className="input tabular" type="number" min={1} max={20} value={local.hue.rateHz} onChange={(e) => setLocal({ ...local, hue: { ...local.hue, rateHz: Number(e.target.value) } })} onBlur={() => save({ hue: local.hue })} /></label>
               </div>
               <div className="row">
-                <button className="btn" disabled={!local.hue.enabled} onClick={async () => { toast("info", "Press the link button on the bridge, then wait…"); try { await request({ type: "huePair" }); } catch (e) { toast("error", (e as Error).message); } }}><Link /> Pair (press the bridge button first)</button>
+                <button className="btn" disabled={!local.hue.enabled} onClick={async () => { toast("info", "Pairing with the bridge…"); try { await request({ type: "huePair" }); } catch (e) { toast("error", (e as Error).message); } }}><Link /> Pair (press the bridge button, then click within 30 s)</button>
                 <button className="btn" disabled={!local.hue.enabled || !settings.hue.username} onClick={() => send({ type: "hueListLights" })}><RefreshCw /> Load lights</button>
-                <span className={`pill ${settings.hue.username ? "ok" : ""}`}>{settings.hue.username ? "paired" : "not paired"}</span>
+                <span className={`pill ${settings.hue.username ? "ok" : ""}`}>{!settings.hue.username ? "not paired" : status?.hue.streaming ? "paired, streaming" : settings.hue.clientKey ? "paired" : "paired without streaming: pair again"}</span>
               </div>
               {status?.hue.lastError && <div className="err">{status.hue.lastError}</div>}
               {hueLights.length > 0 && (
@@ -108,7 +108,7 @@ export function SettingsView() {
                   {hueLights.map((l) => <tr key={l.id}><td className="mono">{l.id}</td><td>{l.name}</td><td className="muted">{l.type}</td><td>{l.reachable ? (l.on ? "on" : "off") : "unreachable"}</td></tr>)}
                 </tbody></table></div>
               )}
-              <p className="hint">Add Hue lights to the plan in the Stage editor and assign them a light number here. Updates are rate limited by the bridge, so Hue follows slow patterns well and fast ones loosely.</p>
+              <p className="hint">Add Hue lights to the plan in the Stage editor and assign them a light number here. While lighting runs, strips are streamed: every segment updates together, in step with the washes. Stop and All off end the stream so the Hue app and dial work again. Without streaming (an older pairing), updates are rate limited and strips lag.</p>
             </div>
           </div>
         )}

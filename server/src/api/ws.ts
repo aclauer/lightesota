@@ -109,10 +109,10 @@ export class WsHub {
     };
   }
 
-  /** Strip secrets (the Hue app key) for everyone below admin. */
+  /** Strip secrets (the Hue app and streaming keys) for everyone below admin. */
   private publicSettings(s: Settings, role: Role): Settings {
     if (roleAllows(role, "admin")) return s;
-    return { ...s, hue: { ...s.hue, username: s.hue.username ? "(hidden)" : "" } };
+    return { ...s, hue: { ...s.hue, username: s.hue.username ? "(hidden)" : "", clientKey: s.hue.clientKey ? "(hidden)" : "" } };
   }
   private broadcastSettings(s: Settings) {
     for (const c of this.clients.values()) this.send(c, { type: "settings", settings: this.publicSettings(s, c.role) });
@@ -237,8 +237,8 @@ export class WsHub {
       case "huePair": {
         const hue = ctx.output.hue;
         if (!hue) throw new Error("Enable Hue and set the bridge IP first");
-        hue.pair().then((username) => {
-          ctx.settingsFile.update((s) => ({ ...s, hue: { ...s.hue, username } }));
+        hue.pair().then(({ username, clientKey }) => {
+          ctx.settingsFile.update((s) => ({ ...s, hue: { ...s.hue, username, clientKey } }));
           ctx.applyConfig();
           this.broadcastSettings(ctx.settingsFile.get());
           this.send(client, { type: "toast", level: "success", text: "Paired with the Hue bridge" });

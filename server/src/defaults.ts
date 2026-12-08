@@ -93,7 +93,7 @@ export function defaultSettings(): Settings {
       fps: 40,
       upstream: { enabled: false, listenPort: 6454, allowFrom: "" },
     },
-    hue: { enabled: false, bridgeIp: "10.10.0.103", username: "", rateHz: 8 },
+    hue: { enabled: false, bridgeIp: "10.10.0.103", username: "", clientKey: "", rateHz: 8 },
     agent: { provider: "hermes", model: HERMES_MODEL, effort: "max", allowApply: true, guestAccess: true, guestIntervalSec: 30, guestTotalPerHour: 60 },
     sharing: { guestPermission: "control", publicUrl: "", venueName: "Office" },
     previewFps: 20,

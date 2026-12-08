@@ -118,7 +118,9 @@ export function validateSettings(raw: unknown): Settings {
   finite(s.artnet.port, 1, 65535, "Art-Net port", true); finite(s.artnet.universe, 0, 32767, "universe", true); finite(s.artnet.fps, 5, 60, "fps");
   bool(s.artnet.upstream.enabled, "upstream enabled"); finite(s.artnet.upstream.listenPort, 1, 65535, "upstream port", true); textValue(s.artnet.upstream.allowFrom, "upstream source");
   // Stored legacy configuration may be retained for rollback; the output authority ignores it.
-  bool(s.hue.enabled, "Hue enabled"); textValue(s.hue.bridgeIp, "Hue IP"); textValue(s.hue.username, "Hue username", 1024); finite(s.hue.rateHz, 1, 50, "Hue rate");
+  bool(s.hue.enabled, "Hue enabled"); textValue(s.hue.bridgeIp, "Hue IP"); textValue(s.hue.username, "Hue username", 1024);
+  if (!/^([0-9a-fA-F]{32})?$/.test(textValue(s.hue.clientKey, "Hue client key", 64))) throw new Error("Invalid Hue client key");
+  finite(s.hue.rateHz, 1, 50, "Hue rate");
   for (const key of Object.keys(s.agent)) if (!["provider", "model", "effort", "anthropic", "allowApply", "guestAccess", "guestIntervalSec", "guestTotalPerHour"].includes(key)) throw new Error(`Unknown agent field ${key}`);
   if (!["hermes", "anthropic"].includes(s.agent.provider)) throw new Error("Invalid agent provider");
   if (!textValue(s.agent.model, "model").trim()) throw new Error("Agent model is required");
